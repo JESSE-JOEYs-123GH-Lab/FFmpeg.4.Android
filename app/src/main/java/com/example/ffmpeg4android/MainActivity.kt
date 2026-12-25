@@ -68,6 +68,14 @@ fun FFmpegScreen(nativeLibDir: String) {
     var outputText by remember { mutableStateOf("Native dir: $nativeLibDir") }
     var inputCachePath by remember { mutableStateOf<String?>(null) }
     var outputCachePath by remember { mutableStateOf<String?>(null) }
+    var vCodec by remember { mutableStateOf("libx264") }
+    var crfVal by remember { mutableStateOf("23") }
+    var presetVal by remember { mutableStateOf("fast") }
+    var scaleVal by remember { mutableStateOf("orig") }
+    var vFilter by remember { mutableStateOf("none") }
+    var aMode by remember { mutableStateOf("copy") }
+    var outExt by remember { mutableStateOf("mp4") }
+    var manualOverride by remember { mutableStateOf(false) }
     var activeProcess by remember { mutableStateOf<Process?>(null) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var isRunning by remember { mutableStateOf(false) }
@@ -87,9 +95,10 @@ fun FFmpegScreen(nativeLibDir: String) {
                     outFile.absolutePath
                 }
                 inputCachePath = cached
-                val outFile = File(context.cacheDir, "output_result.mp4")
+                val outFile = File(context.cacheDir, "output_result.$outExt")
                 outputCachePath = outFile.absolutePath
-                argsText = "-y -i \"$cached\" -c:v libx264 -crf 23 -preset fast -c:a copy \"${outFile.absolutePath}\""
+                manualOverride = false
+                argsText = buildTranscodeCommand(cached, outFile.absolutePath)
                 outputText = "Input klaar: $cached\nOutput target: ${outFile.absolutePath}"
                 isRunning = false
             }
@@ -136,6 +145,54 @@ fun FFmpegScreen(nativeLibDir: String) {
         }
         if (current.isNotEmpty()) tokens.add(current.toString())
         return tokens
+    }
+
+    fun buildTranscodeCommand(inp: String, outPath: String): String {
+        val parts = mutableListOf("-y", "-i", "\"$inp\"")
+        if (vCodec == "copy") {
+            parts += listOf("-c:v", "copy")
+        } else {
+            parts += listOf("-c:v", vCodec)
+            when (vCodec) {
+                "libx264", "libx265" -> parts += listOf("-crf", crfVal, "-preset", presetVal)
+                "libaom-av1" -> parts += listOf("-crf", crfVal, "-b:v", "0")
+            }
+        }
+
+        val vfChain = mutableListOf<String>()
+        when (scaleVal) {
+            "1080p" -> vfChain += "scale=-2:1080"
+            "720p" -> vfChain += "scale=-2:720"
+            "480p" -> vfChain += "scale=-2:480"
+        }
+        when (vFilter) {
+            "flipH" -> vfChain += "hflip"
+            "flipV" -> vfChain += "vflip"
+            "rot90" -> vfChain += "transpose=1"
+            "sharp" -> vfChain += "unsharp=5:5:1.0:5:5:0.0"
+            "eqBoost" -> vfChain += "eq=contrast=1.12:saturation=1.15"
+        }
+        if (vfChain.isNotEmpty() && vCodec != "copy") {
+            parts += listOf("-vf", "\"${vfChain.joinToString(",")}\"")
+        }
+
+        when (aMode) {
+            "copy" -> parts += listOf("-c:a", "copy")
+            "libmp3lame" -> parts += listOf("-c:a", "libmp3lame", "-b:a", "192k")
+            "loudnorm" -> parts += listOf("-af", "\"loudnorm\"", "-c:a", "libmp3lame", "-b:a", "192k")
+            "none" -> parts += "-an"
+        }
+
+        parts += "\"$outPath\""
+        return parts.joinToString(" ")
+    }
+
+    fun refreshAutoArgs() {
+        if (manualOverride) return
+        val inp = inputCachePath ?: "/sdcard/input.mp4"
+        val baseOut = outputCachePath?.substringBeforeLast('.') ?: "/sdcard/output_result"
+        val targetOut = "$baseOut.$outExt"
+        argsText = buildTranscodeCommand(inp, targetOut)
     }
 
     fun resolveSoName(binaryName: String): String =
@@ -211,32 +268,110 @@ fun FFmpegScreen(nativeLibDir: String) {
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                listOf("libx264", "libx265", "libaom-av1", "copy").forEach { codec ->
+                    FilterChip(
+                        selected = vCodec == codec && !manualOverride,
+                        onClick = { vCodec = codec; manualOverride = false; refreshAutoArgs() },
+                        label = { Text("V: $codec") }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf("18", "23", "28").forEach { crf ->
+                    FilterChip(
+                        selected = crfVal == crf && !manualOverride,
+                        onClick = { crfVal = crf; manualOverride = false; refreshAutoArgs() },
+                        label = { Text("CRF $crf") }
+                    )
+                }
+                listOf("ultrafast", "fast", "medium").forEach { pr ->
+                    FilterChip(
+                        selected = presetVal == pr && !manualOverride,
+                        onClick = { presetVal = pr; manualOverride = false; refreshAutoArgs() },
+                        label = { Text(pr) }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf("orig", "1080p", "720p", "480p").forEach { sc ->
+                    FilterChip(
+                        selected = scaleVal == sc && !manualOverride,
+                        onClick = { scaleVal = sc; manualOverride = false; refreshAutoArgs() },
+                        label = { Text("Scale: $sc") }
+                    )
+                }
+                listOf("none", "flipH", "flipV", "rot90", "sharp", "eqBoost").forEach { fl ->
+                    FilterChip(
+                        selected = vFilter == fl && !manualOverride,
+                        onClick = { vFilter = fl; manualOverride = false; refreshAutoArgs() },
+                        label = { Text("FX: $fl") }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf("copy", "libmp3lame", "loudnorm", "none").forEach { am ->
+                    FilterChip(
+                        selected = aMode == am && !manualOverride,
+                        onClick = { aMode = am; manualOverride = false; refreshAutoArgs() },
+                        label = { Text("A: $am") }
+                    )
+                }
+                listOf("mp4", "mkv", "webm").forEach { ext ->
+                    FilterChip(
+                        selected = outExt == ext && !manualOverride,
+                        onClick = { outExt = ext; manualOverride = false; refreshAutoArgs() },
+                        label = { Text(".$ext") }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 FilterChip(
                     selected = argsText == "-version",
-                    onClick = { argsText = "-version" },
+                    onClick = { manualOverride = true; argsText = "-version" },
                     label = { Text("-version") }
                 )
                 FilterChip(
                     selected = argsText == "-encoders",
-                    onClick = { argsText = "-encoders" },
+                    onClick = { manualOverride = true; argsText = "-encoders" },
                     label = { Text("-encoders") }
+                )
+                FilterChip(
+                    selected = argsText == "-filters",
+                    onClick = { manualOverride = true; argsText = "-filters" },
+                    label = { Text("-filters") }
                 )
                 FilterChip(
                     selected = argsText.startsWith("-v quiet"),
                     onClick = {
+                        manualOverride = true
                         val inp = inputCachePath ?: "/sdcard/test.mp4"
                         argsText = "-v quiet -print_format json -show_format -show_streams \"$inp\""
                     },
                     label = { Text("ffprobe JSON") }
-                )
-                FilterChip(
-                    selected = argsText.contains("libx264"),
-                    onClick = {
-                        val inp = inputCachePath ?: "/sdcard/input.mp4"
-                        val out = outputCachePath ?: "/sdcard/output.mp4"
-                        argsText = "-y -i \"$inp\" -c:v libx264 -crf 23 -preset fast -c:a copy \"$out\""
-                    },
-                    label = { Text("x264 MP4") }
                 )
             }
 
@@ -252,7 +387,7 @@ fun FFmpegScreen(nativeLibDir: String) {
                     Text("Kies input")
                 }
                 OutlinedButton(
-                    onClick = { saveOutputLauncher.launch("output_ffmpeg.mp4") },
+                    onClick = { saveOutputLauncher.launch("output_ffmpeg.$outExt") },
                     enabled = !isRunning && outputCachePath != null,
                     modifier = Modifier.weight(1f)
                 ) {
@@ -262,7 +397,7 @@ fun FFmpegScreen(nativeLibDir: String) {
 
             OutlinedTextField(
                 value = argsText,
-                onValueChange = { argsText = it },
+                onValueChange = { manualOverride = true; argsText = it },
                 label = { Text("Argumenten") },
                 modifier = Modifier.fillMaxWidth()
             )
