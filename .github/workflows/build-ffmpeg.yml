@@ -1,0 +1,84 @@
+name: Build FFmpeg arm64-v8a
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-native:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm yasm pkg-config cmake ninja-build curl xz-utils
+
+      - name: Setup Android NDK r28b
+        uses: android-actions/setup-ndk@v2
+        with:
+          ndk-version: r28b
+
+      - name: Build FFmpeg & FFprobe for arm64-v8a
+        run: |
+          set -e
+          WORKDIR="$PWD/ffmpeg_src"
+          mkdir -p "$WORKDIR"
+          cd "$WORKDIR"
+
+          curl -sSL https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz -o ffmpeg.tar.xz
+          tar -xf ffmpeg.tar.xz
+          cd ffmpeg-8.1.3
+
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          API=21
+          CC="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
+          CXX="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
+          AR="$TOOLCHAIN/bin/llvm-ar"
+          RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          STRIP="$TOOLCHAIN/bin/llvm-strip"
+
+          ./configure \
+            --prefix="$WORKDIR/install" \
+            --target-os=android \
+            --arch=aarch64 \
+            --enable-cross-compile \
+            --cc="$CC" \
+            --cxx="$CXX" \
+            --ar="$AR" \
+            --ranlib="$RANLIB" \
+            --strip="$STRIP" \
+            --sysroot="$TOOLCHAIN/sysroot" \
+            --enable-pthreads \
+            --enable-pic \
+            --disable-shared \
+            --enable-static \
+            --disable-doc \
+            --disable-debug \
+            --enable-jni \
+            --enable-mediacodec \
+            --enable-gpl \
+            --disable-avdevice \
+            --enable-protocol=file \
+            --enable-decoder=h264_mediacodec,hevc_mediacodec,mpeg4_mediacodec \
+            --enable-filter=scale,fps,crop,transpose,hflip,vflip,eq,hue,unsharp,aformat,volume,loudnorm \
+            --extra-libs="-lm -lc++_static -lc++abi"
+
+          make -j"$(nproc)"
+          make install
+
+      - name: Copy binaries to jniLibs
+        run: |
+          cp -f ffmpeg_src/install/bin/ffmpeg app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+          cp -f ffmpeg_src/install/bin/ffprobe app/src/main/jniLibs/arm64-v8a/libffprobe.so
+          chmod 0755 app/src/main/jniLibs/arm64-v8a/libffmpeg.so app/src/main/jniLibs/arm64-v8a/libffprobe.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+
+      - name: Commit updated binaries
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/jniLibs/arm64-v8a/libffmpeg.so app/src/main/jniLibs/arm64-v8a/libffprobe.so
+          git diff --staged --quiet || git commit -m "Rebuild arm64-v8a ffmpeg and ffprobe binaries with extra filters"
+          git push origin main
