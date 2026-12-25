@@ -1,8 +1,15 @@
 package com.example.ffmpeg4android
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,13 +19,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,12 +35,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -40,7 +52,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                FFmpegScreen(nativeLibDir = applicationInfo.nativeLibraryDir)
+                FFmpegScreen()
             }
         }
     }
@@ -48,28 +60,122 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FFmpegScreen(nativeLibDir: String) {
+fun FFmpegScreen() {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val binDir = remember { File(context.filesDir, "bin") }
+
     var argsText by remember { mutableStateOf("-version") }
-    var outputText by remember { mutableStateOf("Native dir: $nativeLibDir") }
+    var outputText by remember { mutableStateOf("Bin dir: ${binDir.absolutePath}") }
+    var inputCachePath by remember { mutableStateOf<String?>(null) }
+    var outputCachePath by remember { mutableStateOf<String?>(null) }
+    var activeProcess by remember { mutableStateOf<Process?>(null) }
+    var activeJob by remember { mutableStateOf<Job?>(null) }
     var isRunning by remember { mutableStateOf(false) }
+
+    fun ensureBinary(binaryName: String): File {
+        if (!binDir.exists()) binDir.mkdirs()
+        val target = File(binDir, binaryName)
+        val assetSize = try {
+            context.assets.openFd("bin/$binaryName").length
+        } catch (_: Exception) {
+            context.assets.open("bin/$binaryName").use { it.available().toLong() }
+        }
+        if (!target.exists() || (assetSize > 0 && target.length() != assetSize)) {
+            val tmp = File(binDir, "$binaryName.tmp")
+            context.assets.open("bin/$binaryName").use { input ->
+                FileOutputStream(tmp).use { output -> input.copyTo(output) }
+            }
+            tmp.setReadable(true, false)
+            tmp.setExecutable(true, false)
+            if (target.exists()) target.delete()
+            tmp.renameTo(target)
+        }
+        if (!target.canExecute()) {
+            target.setExecutable(true, false)
+        }
+        return target
+    }
+
+    val pickInputLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                isRunning = true
+                outputText = "Inputbestand kopiëren naar cache..."
+                val cached = withContext(Dispatchers.IO) {
+                    val outFile = File(context.cacheDir, "input_media")
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                    }
+                    outFile.absolutePath
+                }
+                inputCachePath = cached
+                val outFile = File(context.cacheDir, "output_result.mp4")
+                outputCachePath = outFile.absolutePath
+                argsText = "-y -i \"$cached\" -c:v libx264 -crf 23 -preset fast -c:a copy \"${outFile.absolutePath}\""
+                outputText = "Input klaar: $cached\nOutput target: ${outFile.absolutePath}"
+                isRunning = false
+            }
+        }
+    }
+
+    val saveOutputLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4")
+    ) { uri: Uri? ->
+        val outPath = outputCachePath
+        if (uri != null && outPath != null) {
+            scope.launch {
+                val msg = withContext(Dispatchers.IO) {
+                    val src = File(outPath)
+                    if (!src.exists()) return@withContext "Geen outputbestand gevonden om op te slaan."
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        src.inputStream().use { input -> input.copyTo(out) }
+                    }
+                    "Opgeslagen (${src.length()} bytes)."
+                }
+                outputText = "$outputText\n$msg"
+            }
+        }
+    }
+
+    fun splitShellArgs(raw: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val current = StringBuilder()
+        var quoteChar: Char? = null
+        for (ch in raw) {
+            when {
+                quoteChar != null -> {
+                    if (ch == quoteChar) quoteChar = null else current.append(ch)
+                }
+                ch == '"' || ch == '\'' -> quoteChar = ch
+                ch.isWhitespace() -> {
+                    if (current.isNotEmpty()) {
+                        tokens.add(current.toString())
+                        current.clear()
+                    }
+                }
+                else -> current.append(ch)
+            }
+        }
+        if (current.isNotEmpty()) tokens.add(current.toString())
+        return tokens
+    }
 
     fun runBinary(binaryName: String, args: String) {
         if (isRunning) return
         isRunning = true
-        outputText = "Bezig met uitvoeren van $binaryName $args..."
-        scope.launch {
+        outputText = "Voorbereiden & starten: $binaryName $args\n"
+        val job = scope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
-                    val binFile = File(nativeLibDir, binaryName)
-                    if (!binFile.exists()) {
-                        return@withContext "Binary niet gevonden: ${binFile.absolutePath}"
-                    }
-                    val cmd = listOf(binFile.absolutePath) +
-                        args.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                    val binFile = ensureBinary(binaryName)
+                    val cmd = listOf(binFile.absolutePath) + splitShellArgs(args.trim())
                     val process = ProcessBuilder(cmd)
                         .redirectErrorStream(true)
                         .start()
+                    activeProcess = process
                     val sb = StringBuilder()
                     BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                         var line: String?
@@ -82,11 +188,27 @@ fun FFmpegScreen(nativeLibDir: String) {
                     sb.toString()
                 } catch (e: Exception) {
                     "Fout: ${e.message}"
+                } finally {
+                    activeProcess = null
                 }
             }
             outputText = result
             isRunning = false
         }
+        activeJob = job
+    }
+
+    fun stopBinary() {
+        activeProcess?.destroyForcibly()
+        activeJob?.cancel()
+        activeProcess = null
+        isRunning = false
+        outputText = "$outputText\nProces afgebroken."
+    }
+
+    fun copyOutputToClipboard() {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("FFmpeg.4.Android Log", outputText))
     }
 
     Scaffold(
@@ -98,16 +220,71 @@ fun FFmpegScreen(nativeLibDir: String) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = argsText == "-version",
+                    onClick = { argsText = "-version" },
+                    label = { Text("-version") }
+                )
+                FilterChip(
+                    selected = argsText == "-encoders",
+                    onClick = { argsText = "-encoders" },
+                    label = { Text("-encoders") }
+                )
+                FilterChip(
+                    selected = inputCachePath != null && argsText.startsWith("-v quiet"),
+                    onClick = {
+                        val inp = inputCachePath ?: "/sdcard/test.mp4"
+                        argsText = "-v quiet -print_format json -show_format -show_streams \"$inp\""
+                    },
+                    label = { Text("ffprobe JSON") }
+                )
+                FilterChip(
+                    selected = inputCachePath != null && argsText.contains("libx264"),
+                    onClick = {
+                        val inp = inputCachePath ?: "/sdcard/input.mp4"
+                        val out = outputCachePath ?: "/sdcard/output.mp4"
+                        argsText = "-y -i \"$inp\" -c:v libx264 -crf 23 -preset fast -c:a copy \"$out\""
+                    },
+                    label = { Text("x264 MP4") }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { pickInputLauncher.launch(arrayOf("video/*", "*/*")) },
+                    enabled = !isRunning,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Kies input")
+                }
+                OutlinedButton(
+                    onClick = { saveOutputLauncher.launch("output_ffmpeg.mp4") },
+                    enabled = !isRunning && outputCachePath != null,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Sla output op")
+                }
+            }
+
             OutlinedTextField(
                 value = argsText,
                 onValueChange = { argsText = it },
                 label = { Text("Argumenten") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true
+                modifier = Modifier.fillMaxWidth()
             )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -117,16 +294,23 @@ fun FFmpegScreen(nativeLibDir: String) {
                     enabled = !isRunning,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Run ffmpeg")
+                    Text("ffmpeg")
                 }
                 Button(
                     onClick = { runBinary("ffprobe", argsText) },
                     enabled = !isRunning,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Run ffprobe")
+                    Text("ffprobe")
+                }
+                OutlinedButton(
+                    onClick = { if (isRunning) stopBinary() else copyOutputToClipboard() },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (isRunning) "Stop" else "Kopieer log")
                 }
             }
+
             Surface(
                 tonalElevation = 2.dp,
                 modifier = Modifier
