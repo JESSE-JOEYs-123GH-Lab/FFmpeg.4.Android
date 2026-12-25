@@ -52,7 +52,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                FFmpegScreen()
+                FFmpegScreen(nativeLibDir = applicationInfo.nativeLibraryDir)
             }
         }
     }
@@ -60,42 +60,17 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FFmpegScreen() {
+fun FFmpegScreen(nativeLibDir: String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val binDir = remember { File(context.filesDir, "bin") }
 
     var argsText by remember { mutableStateOf("-version") }
-    var outputText by remember { mutableStateOf("Bin dir: ${binDir.absolutePath}") }
+    var outputText by remember { mutableStateOf("Native dir: $nativeLibDir") }
     var inputCachePath by remember { mutableStateOf<String?>(null) }
     var outputCachePath by remember { mutableStateOf<String?>(null) }
     var activeProcess by remember { mutableStateOf<Process?>(null) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var isRunning by remember { mutableStateOf(false) }
-
-    fun ensureBinary(binaryName: String): File {
-        if (!binDir.exists()) binDir.mkdirs()
-        val target = File(binDir, binaryName)
-        val assetSize = try {
-            context.assets.openFd("bin/$binaryName").length
-        } catch (_: Exception) {
-            context.assets.open("bin/$binaryName").use { it.available().toLong() }
-        }
-        if (!target.exists() || (assetSize > 0 && target.length() != assetSize)) {
-            val tmp = File(binDir, "$binaryName.tmp")
-            context.assets.open("bin/$binaryName").use { input ->
-                FileOutputStream(tmp).use { output -> input.copyTo(output) }
-            }
-            tmp.setReadable(true, false)
-            tmp.setExecutable(true, false)
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
-        }
-        if (!target.canExecute()) {
-            target.setExecutable(true, false)
-        }
-        return target
-    }
 
     val pickInputLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -163,14 +138,21 @@ fun FFmpegScreen() {
         return tokens
     }
 
+    fun resolveSoName(binaryName: String): String =
+        if (binaryName == "ffprobe") "libffprobe.so" else "libffmpeg.so"
+
     fun runBinary(binaryName: String, args: String) {
         if (isRunning) return
         isRunning = true
-        outputText = "Voorbereiden & starten: $binaryName $args\n"
+        outputText = "Starten: $binaryName $args\n"
         val job = scope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
-                    val binFile = ensureBinary(binaryName)
+                    val soName = resolveSoName(binaryName)
+                    val binFile = File(nativeLibDir, soName)
+                    if (!binFile.exists()) {
+                        return@withContext "Binary ontbreekt: ${binFile.absolutePath}"
+                    }
                     val cmd = listOf(binFile.absolutePath) + splitShellArgs(args.trim())
                     val process = ProcessBuilder(cmd)
                         .redirectErrorStream(true)
@@ -240,7 +222,7 @@ fun FFmpegScreen() {
                     label = { Text("-encoders") }
                 )
                 FilterChip(
-                    selected = inputCachePath != null && argsText.startsWith("-v quiet"),
+                    selected = argsText.startsWith("-v quiet"),
                     onClick = {
                         val inp = inputCachePath ?: "/sdcard/test.mp4"
                         argsText = "-v quiet -print_format json -show_format -show_streams \"$inp\""
@@ -248,7 +230,7 @@ fun FFmpegScreen() {
                     label = { Text("ffprobe JSON") }
                 )
                 FilterChip(
-                    selected = inputCachePath != null && argsText.contains("libx264"),
+                    selected = argsText.contains("libx264"),
                     onClick = {
                         val inp = inputCachePath ?: "/sdcard/input.mp4"
                         val out = outputCachePath ?: "/sdcard/output.mp4"
