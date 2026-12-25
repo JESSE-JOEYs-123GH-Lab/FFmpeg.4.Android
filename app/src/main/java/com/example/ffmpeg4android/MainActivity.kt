@@ -108,7 +108,7 @@ fun FFmpegScreen(nativeLibDir: String) {
         if (uri != null && outPath != null) {
             scope.launch {
                 val msg = withContext(Dispatchers.IO) {
-                    val argOut = Regex("\"([^\"]+)\"|(\S+)").findAll(argsText)
+                    val argOut = Regex("""(?:"([^"]+)"|(\S+))""").findAll(argsText)
                         .map { it.groupValues[1].ifEmpty { it.groupValues[2] } }
                         .lastOrNull { it.startsWith(context.cacheDir.absolutePath) && it != inputCachePath }
                     val candidate = File(argOut ?: outPath)
