@@ -68,6 +68,7 @@ fun FFmpegScreen(nativeLibDir: String) {
     var outputText by remember { mutableStateOf("Native dir: $nativeLibDir") }
     var inputCachePath by remember { mutableStateOf<String?>(null) }
     var outputCachePath by remember { mutableStateOf<String?>(null) }
+    var sourceDisplayName by remember { mutableStateOf<String?>(null) }
     var activeProcess by remember { mutableStateOf<Process?>(null) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var isRunning by remember { mutableStateOf(false) }
@@ -86,6 +87,10 @@ fun FFmpegScreen(nativeLibDir: String) {
                     }
                     outFile.absolutePath
                 }
+                val dispName = context.contentResolver.query(
+                    uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null
+                )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                sourceDisplayName = dispName
                 inputCachePath = cached
                 val outFile = File(context.cacheDir, "output_result.mp4")
                 outputCachePath = outFile.absolutePath
@@ -103,8 +108,14 @@ fun FFmpegScreen(nativeLibDir: String) {
         if (uri != null && outPath != null) {
             scope.launch {
                 val msg = withContext(Dispatchers.IO) {
-                    val src = File(outPath)
-                    if (!src.exists()) return@withContext "Geen outputbestand gevonden om op te slaan."
+                    val argOut = Regex("\"([^\"]+)\"|(\S+)").findAll(argsText)
+                        .map { it.groupValues[1].ifEmpty { it.groupValues[2] } }
+                        .lastOrNull { it.startsWith(context.cacheDir.absolutePath) && it != inputCachePath }
+                    val candidate = File(argOut ?: outPath)
+                    val fallback = File(context.cacheDir, "output_result2.mp4").takeIf { it.exists() }
+                        ?: File(context.cacheDir, "output_result.mp4").takeIf { it.exists() }
+                    val src = if (candidate.exists()) candidate else fallback
+                    if (src == null || !src.exists()) return@withContext "Geen outputbestand gevonden om op te slaan."
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         src.inputStream().use { input -> input.copyTo(out) }
                     }
@@ -252,7 +263,14 @@ fun FFmpegScreen(nativeLibDir: String) {
                     Text("Kies input")
                 }
                 OutlinedButton(
-                    onClick = { saveOutputLauncher.launch("output_ffmpeg.mp4") },
+                    onClick = {
+                        val baseName = sourceDisplayName
+                            ?.substringBeforeLast('.')
+                            ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                            ?.ifBlank { "output" }
+                            ?: "output"
+                        saveOutputLauncher.launch("${baseName}_ffmpeg.mp4")
+                    },
                     enabled = !isRunning && outputCachePath != null,
                     modifier = Modifier.weight(1f)
                 ) {
